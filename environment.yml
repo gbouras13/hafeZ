@@ -1,4 +1,4 @@
-name: hafeZ
+name: hafeZ_pr
 channels:
   - bioconda
   - conda-forge
@@ -6,7 +6,7 @@ channels:
 dependencies:
   - biopython >=1.78
   - blast >=2.10
-  - pyhmmer >=0.10.0
+  - pyhmmer >=0.10.0,<0.11.0
   - matplotlib-base >=3.3.4
   - minimap2 >=2.18
   - mosdepth >=0.3.1

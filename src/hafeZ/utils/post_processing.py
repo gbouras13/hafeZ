@@ -315,11 +315,10 @@ def output_all_phrogs(
 
     df = df.merge(phrogs_annot_df, on="phrog", how="left")
 
-    # Replace NaN values in the 'annot' column with 'hypothetical protein'
-    df["annot"].fillna("hypothetical protein", inplace=True)
 
-    # Replace NaN values in the 'category' column with 'unknown function'
-    df["category"].fillna("unknown function", inplace=True)
+    # Replace NaN values in the 'annot' column with 'hypothetical protein'
+    df["annot"] = df["annot"].fillna("hypothetical protein")
+    df["category"] = df["category"].fillna("unknown function")
 
     df = df.reset_index(drop=True)
     df.to_csv(output / "hafeZ_pyhmmer_hits.tsv", sep="\t", index=False)

@@ -2,6 +2,7 @@ import itertools
 import multiprocessing
 import os
 import re
+import math
 import subprocess
 import sys
 import time
@@ -917,30 +918,22 @@ class Haf:
                 self.circular_df.loc[index, "contig_split"] = np.nan
 
     def collecting_clipped_reads(self, output: Path, threads: int) -> None:
-        """
-        Collect soft clipped reads and write them to a FASTQ file.
+        # 1. Check if the dataframe is empty before starting
+        if self.roi_df is None or self.roi_df.empty:
+            logger.info("No ROIs available to collect clipped reads.")
+            return
 
-        Args:
-            clips (pd.DataFrame): DataFrame containing clipped reads data.
-            output (Path): Path to the output folder where the FASTQ file will be saved.
-            threads (int): Number of threads for parallel processing.
-
-        Returns:
-            None
-
-        This method collects soft clipped reads and writes them to a FASTQ file.
-        The collected reads are also removed from the ROI DataFrame.
-
-        Example:
-            updated_roi_df = self.collecting_clipped_reads(clips, output, threads)
-        """
         self.roi_df = self.roi_df.reset_index(drop=True)
         chunks, pool = split_df_for_multiproc(self.roi_df, threads)
         values = pool.map(partial(collect_clips, clips=self.clips_df), chunks)
+        
+        # 2. Check if we actually got any results back from the workers
+        if not values or all(item is None for item in values):
+            logger.info("No clipped reads were found for these ROIs.")
+            return
+
         read_list = list(itertools.chain.from_iterable([item[0] for item in values]))
         self.roi_df = pd.concat([item[1] for item in values])
-        clipped_reads: Path = output / "temp_soft_clipped.fastq"
-        SeqIO.write(read_list, clipped_reads, "fastq")
 
     def map_clipped_reads(self, output, threads, genome, memory_limit, logdir) -> None:
         """
@@ -950,46 +943,76 @@ class Haf:
             output (Path): Path to the output directory.
             threads (int): Number of threads for parallel processing.
             genome (str): Path to the reference genome file.
-            memory_limit (str): Memory limit for samtools sort.
+            memory_limit (str): Total memory limit for samtools sort (e.g., '16G', '8000M').
             logdir (Path): Path to the directory for log files.
 
         This method maps soft clipped reads to a reference genome using minimap2.
-        It then sorts and indexes the resulting SAM file using samtools.
-
+        It then safely calculates per-thread memory, sorts, and indexes the resulting SAM file.
         """
+        
+        # --- Memory Calculation for samtools sort ---
+        # samtools sort -m requires memory *per thread*. 
+        # We parse the total limit, convert to Megabytes, and divide by threads.
+        mem_str = str(memory_limit).strip().upper()
+        match = re.match(r"^(\d+)([KMG]?)$", mem_str)
+        
+        if match:
+            mem_val = int(match.group(1))
+            unit = match.group(2)
+            
+            if unit == 'G':
+                mem_in_mb = mem_val * 1024
+            elif unit == 'K':
+                mem_in_mb = max(1, mem_val // 1024)
+            else: # 'M' or no unit provided (assume M)
+                mem_in_mb = mem_val
+                
+            # Calculate per-thread MB and ensure a safe minimum fallback (e.g., 250M)
+            per_thread_mb = max(250, math.floor(mem_in_mb / int(threads)))
+            mem_per_thread = f"{per_thread_mb}M"
+        else:
+            # Safe default if parsing fails (samtools default is usually 768M)
+            mem_per_thread = "768M" 
+        # --------------------------------------------
 
-        clipped_reads: Path = output / "temp_soft_clipped.fastq"
-        out_sam: Path = output / "temp_minimap_clipped.sam"
-        out_sorted_bam: Path = output / "temp_minimap_clipped_sorted.bam"
+        clipped_reads = output / "temp_soft_clipped.fastq"
+        out_sam = output / "temp_minimap_clipped.sam"
+        out_sorted_bam = output / "temp_minimap_clipped_sorted.bam"
 
+        # 1. Minimap2 Mapping
+        minimap2_cmd = f"-ax sr {genome} {clipped_reads} -t {str(threads)} -o {out_sam}"
         minimap2 = ExternalTool(
             tool="minimap2",
-            input=f"",
-            output=f"",
-            params=f"-ax sr {genome} {clipped_reads} -t {str(threads)} -o {out_sam} ",
+            input="",
+            output="",
+            params=minimap2_cmd,
             logdir=logdir,
         )
-
+        logger.info(f"Mapping reads with the command: minimap2 {minimap2_cmd}")
         ExternalTool.run_tool(minimap2)
 
+        # 2. Samtools Sort
+        samtools_sort_cmd = f"sort -@ {str(threads)} -m {mem_per_thread} -o {out_sorted_bam} {out_sam}"
         samtools_sort = ExternalTool(
             tool="samtools",
-            input=f"",
-            output=f"",
-            params=f"sort  -@ {str(threads)} -m {memory_limit} -o {out_sorted_bam} {out_sam} ",
+            input="",
+            output="",
+            params=samtools_sort_cmd,
             logdir=logdir,
         )
-
+        logger.info(f"Sorting the SAM file with the command: samtools {samtools_sort_cmd}")
         ExternalTool.run_tool(samtools_sort)
 
+        # 3. Samtools Index
+        samtools_index_cmd = f"index -@ {str(threads)} {out_sorted_bam}"
         samtools_index = ExternalTool(
             tool="samtools",
-            input=f"",
-            output=f"",
-            params=f"index  -@ {str(threads)} -b {out_sorted_bam} ",
+            input="",
+            output="",
+            params=samtools_index_cmd,
             logdir=logdir,
         )
-
+        logger.info(f"Indexing the sorted BAM file with the command: samtools {samtools_index_cmd}")
         ExternalTool.run_tool(samtools_index)
 
     def seperate_rois_near_ends(self) -> None:
