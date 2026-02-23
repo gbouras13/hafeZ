@@ -208,7 +208,7 @@ def common_options(func):
 @click.help_option("--help", "-h")
 @click.version_option(get_version(), "--version", "-V")
 def main_cli():
-    1 + 1
+    pass
 
 
 """
@@ -406,101 +406,178 @@ def short(
 
     # find evidence of pairs of reads that are distant from each other (i.e. look to span deletion)
     logger.info("Finding distant read pairs.")
-    haf.find_far_reads(
-        width, neighbourhood
-    )  ##### might want to make this a non exclusion stage and instead an informative stage (i.e. dont delete those that dont have, instead just make column value that says it )
+    haf.find_far_reads(width, neighbourhood)
 
-    #### combine roi_df and end_df for next steps: ####
-    if haf.end_roi_df is not None and haf.end_roi_df is not None:
-        if len(haf.roi_df) > 0 and len(haf.end_roi_df) > 0:
-            haf.roi_df = pd.concat([haf.roi_df, haf.end_roi_df])
-            haf.roi_df = haf.roi_df.reset_index(drop=True)
-        elif len(haf.roi_df) == 0 and len(haf.end_roi_df) > 0:
-            haf.roi_df = haf.end_roi_df
+    # --- 1. Refine INTERNAL ROIs (middle of contigs) ---
+    if haf.roi_df is not None and len(haf.roi_df) > 0:
+        logger.info("Finding clipped reads for internal ROIs.")
+        haf.find_soft_clippings(width, threads, neighbourhood)
 
-    #### find soft clipped reads  ####
-    if haf.end_roi_df is not None:
-        if len(haf.roi_df) > 0:
-            logger.info("Finding clipped reads.")
-            haf.find_soft_clippings(width, threads, neighbourhood)
-
-    #### refine rois at ends #
-    if haf.end_roi_df is not None:
-        if len(haf.roi_df) > 0:
+        # Only proceed with internal refinement if some ROIs survived the soft-clip filter
+        if haf.roi_df is not None and len(haf.roi_df) > 0:
+            logger.info("Finding ROIs at ends")
             haf.find_contig_end_rois_again(neighbourhood)
-
-    # calculate median Z-scores and filter rois
-
-    if haf.end_roi_df is not None:
-        if len(haf.roi_df) > 0:
+            
             logger.info("Calculating median Z-score for each ROI.")
-            #### calculate median Z-score for each roi ####
             haf.calc_roi_Z_medians(cov, median, mad, median_z_cutoff, threads)
-
-    #### filter rois using median Z-score for each roi ####
-    if haf.end_roi_df is not None:
-        if len(haf.roi_df) > 0:
+            
             logger.info("Filtering ROIs using the median Z-score.")
             haf.filter_Z_medians()
+            
+            if haf.roi_df is not None and len(haf.roi_df) > 0:
+                haf.keep_only_x_best(keep_threshold)
+                
+                logger.info("Checking for circular ROIs (possible phage plasmids).")
+                haf.check_for_circular_roi()
+        else:
+            logger.info("No internal ROIs left to refine after soft-clipping filter.")
+    else:
+        logger.info("No internal ROIs to refine.")
 
-    ### filter to keep only best X rois ####
-    if haf.end_roi_df is not None:
-        if len(haf.roi_df) > 0:
-            haf.keep_only_x_best(keep_threshold)
 
-    #### check to see if any rois are circular ####
-    if haf.end_roi_df is not None:
-        if len(haf.roi_df) > 0:
-            logger.info("Checking for circular ROIs (possible phage plasmids).")
-            haf.check_for_circular_roi()
-
-    # no extra
+    # --- 2. Extra Accuracy Checks & Mapping ---
     if no_extra is False:
-        ### collect the ends of the soft clipped reads found, map them, collect the results and process them ####
+        logger.info("Running extra accuracy checks using clipped sequences. This might give same results, might give extra rois. Use with caution.")
+        
+        has_internal = haf.roi_df is not None and len(haf.roi_df) > 0
+        has_ends = haf.end_roi_df is not None and len(haf.end_roi_df) > 0
 
-        if haf.end_roi_df is not None:
-            if len(haf.roi_df) > 0:
-                logger.info("Collecting clipped end reads.")
-                haf.collecting_clipped_reads(output, threads)
+        if has_internal or has_ends:
+            
+            # --- FIX: Ensure clips_df is populated even if internal filter was skipped ---
+            if "rname" not in haf.clips_df.columns:
+                logger.info("Extracting soft-clipped reads from SAM dataframe.")
+                haf.clips_df = haf.sam_df[
+                    (haf.sam_df["cigar"].str.count("M") == 1)
+                    & (haf.sam_df["cigar"].str.count("S") == 1)
+                    & (haf.sam_df["cigar"].str.count("I") == 0)
+                    & (haf.sam_df["cigar"].str.count("X") == 0)
+                    & (haf.sam_df["cigar"].str.count("D") == 0)
+                ]
+            # ---------------------------------------------------------------------------------
+
+            # Step A: Collect and map ALL clipped reads (Internal + Ends) together
+            original_internal_df = haf.roi_df
+            combined_dfs = []
+            if has_internal: combined_dfs.append(haf.roi_df)
+            if has_ends: combined_dfs.append(haf.end_roi_df)
+            
+            # Temporarily combine so the mapping tool sees everything
+            haf.roi_df = pd.concat(combined_dfs).reset_index(drop=True)
+
+            # --- FIX: Ensure proper column names for downstream functions ---
+            if "start" in haf.roi_df.columns:
+                if "start_pos" not in haf.roi_df.columns:
+                    haf.roi_df["start_pos"] = haf.roi_df["start"]
+                else:
+                    haf.roi_df["start_pos"] = haf.roi_df["start_pos"].fillna(haf.roi_df["start"])
+            
+            if "end" in haf.roi_df.columns:
+                if "end_pos" not in haf.roi_df.columns:
+                    haf.roi_df["end_pos"] = haf.roi_df["end"]
+                else:
+                    haf.roi_df["end_pos"] = haf.roi_df["end_pos"].fillna(haf.roi_df["end"])
+
+            if "accession" in haf.roi_df.columns:
+                if "roi" not in haf.roi_df.columns:
+                    haf.roi_df["roi"] = haf.roi_df["accession"]
+                else:
+                    haf.roi_df["roi"] = haf.roi_df["roi"].fillna(haf.roi_df["accession"])
+            # ------------------------------------------------------------------
+            
+            logger.info("Collecting clipped end reads.")
+            haf.collecting_clipped_reads(output, threads)
+
+            # --- FIX: Prevent minimap2 from crashing on an empty file ---
+            fastq_file = output / "temp_soft_clipped.fastq"
+            if fastq_file.exists() and fastq_file.stat().st_size > 0:
                 logger.info("Mapping clipped reads.")
                 haf.map_clipped_reads(output, threads, genome, memory_limit, logdir)
 
-                logger.info("Finding any ROIs that span an entire contig.")
-                haf.seperate_rois_near_ends()
+                # Restore the internal df pointer so Step B only processes internal ROIs
+                haf.roi_df = original_internal_df
 
-        if haf.end_roi_df is not None:
-            if len(haf.roi_df) > 0:
-                logger.info("Processing clipped read SAM file.")
-                haf.process_clip_sam(output)
+                # Step B: Process Internal ROIs
+                if has_internal:
+                    logger.info("Finding any ROIs that span an entire contig.")
+                    haf.seperate_rois_near_ends()
+                    
+                    logger.info("Processing clipped read SAM file for internal ROIs.")
+                    try:
+                        haf.process_clip_sam(output)
+                    except Exception as e:
+                        logger.error(f"Exception in process_clip_sam: {e}", exc_info=True)
+                        exit_error_gracefully(output, all_zscores, depths, median, mad, start_time)
+                        return
 
-                if haf.clip_end_df.empty is True:  # only
-                    exit_error_gracefully(
-                        output, all_zscores, depths, median, mad, start_time
-                    )
-                    logger.error("No RoIs found at all with clipped reads.")
-                else:
-                    haf.get_clip_pos(output)
+                    if haf.clip_roi_df is None or haf.clip_roi_df.empty is True:
+                        logger.warning("No clipped reads mapped successfully for internal ROIs.")
+                    else:
+                        try:
+                            haf.get_clip_pos(output)
+                        except Exception as e:
+                            logger.error(f"Exception in get_clip_pos: {e}", exc_info=True)
+                            exit_error_gracefully(output, all_zscores, depths, median, mad, start_time)
+                            return
 
-        # need to test this - my test data doesn't have it
-        if haf.end_roi_df is not None:
-            if len(haf.end_roi_df) > 0:
-                haf.process_clip_sam_end_rois(output)
-                haf.get_clip_pos_end_rois(premap.raw_seq_dict)
+                # Step C: Process End-of-Contig ROIs
+                if has_ends:
+                    logger.info('Processing end-of-contig ROIs.')
 
-        if haf.end_roi_df is not None:
-            if len(haf.end_roi_df) > 0:
-                haf.filter_by_end_status()
+                    # Temporarily point roi_df to end_roi_df for these specific methods
+                    original_roi_df = haf.roi_df
+                    haf.roi_df = haf.end_roi_df 
+                    
+                    # Ensure end_roi_df also has the correct column names
+                    if "start" in haf.roi_df.columns:
+                        if "start_pos" not in haf.roi_df.columns:
+                            haf.roi_df["start_pos"] = haf.roi_df["start"]
+                        else:
+                            haf.roi_df["start_pos"] = haf.roi_df["start_pos"].fillna(haf.roi_df["start"])
+                    if "end" in haf.roi_df.columns:
+                        if "end_pos" not in haf.roi_df.columns:
+                            haf.roi_df["end_pos"] = haf.roi_df["end"]
+                        else:
+                            haf.roi_df["end_pos"] = haf.roi_df["end_pos"].fillna(haf.roi_df["end"])
+                    if "accession" in haf.roi_df.columns:
+                        if "roi" not in haf.roi_df.columns:
+                            haf.roi_df["roi"] = haf.roi_df["accession"]
+                        else:
+                            haf.roi_df["roi"] = haf.roi_df["roi"].fillna(haf.roi_df["accession"])
 
-        if haf.end_roi_df is not None:
-            if len(haf.end_roi_df) > 0:
-                haf.reformat_end_roi_tables(premap.raw_seq_dict)
+                    try:
+                        haf.process_clip_sam_end_rois(output)
+                        haf.get_clip_pos_end_rois(premap.raw_seq_dict)
+                    except Exception as e:
+                        logger.error(f"Exception in end-of-contig clipped SAM processing: {e}", exc_info=True)
+                        exit_error_gracefully(output, all_zscores, depths, median, mad, start_time)
+                        return
+                    
+                    # Restore the original roi_df 
+                    haf.roi_df = original_roi_df
+
+                    haf.filter_by_end_status()
+                    if haf.end_roi_df is not None and len(haf.end_roi_df) > 0:
+                        haf.reformat_end_roi_tables(premap.raw_seq_dict)
+            else:
+                # If the fastq is empty, we gracefully skip mapping and restore the pointer
+                logger.warning("No soft-clipped reads found (likely due to blunt contig ends). Skipping clipping accuracy checks.")
+                haf.roi_df = original_internal_df
+
+        else: 
+            logger.info("No ROIs to check with clipped reads")
+
+    else: 
+        logger.info('Skipping extra accuracy checks using clipped sequences as -N/--no_extra flag is given. This might give same results, might give extra rois. Use with caution.')
 
     #### rejoin all databases together ####
     df_list = []
     for i in [haf.roi_df, haf.end_roi_df, haf.circular_df]:
         if i is not None:
-            if len(i) > 0:
+            # --- FIX: Prevent dummy initializations ('col1') from being merged ---
+            if len(i) > 0 and "col1" not in i.columns:
                 df_list.append(i)
+                
     if len(df_list) > 1:
         roi_df = pd.concat(df_list)
         roi_df = roi_df.reset_index(drop=True)
@@ -509,6 +586,44 @@ def short(
     elif len(df_list) == 0:
         exit_error_gracefully(output, all_zscores, depths, median, mad, start_time)
         logger.error("No ROIs found.")
+
+    # --- FIX: Ensure proper column names exist before final ORF prediction ---
+    if "start" in roi_df.columns:
+        if "start_pos" not in roi_df.columns:
+            roi_df["start_pos"] = roi_df["start"]
+        else:
+            roi_df["start_pos"] = roi_df["start_pos"].fillna(roi_df["start"])
+            
+    if "end" in roi_df.columns:
+        if "end_pos" not in roi_df.columns:
+            roi_df["end_pos"] = roi_df["end"]
+        else:
+            roi_df["end_pos"] = roi_df["end_pos"].fillna(roi_df["end"])
+
+    if "accession" in roi_df.columns:
+        if "roi" not in roi_df.columns:
+            roi_df["roi"] = roi_df["accession"]
+        else:
+            roi_df["roi"] = roi_df["roi"].fillna(roi_df["accession"])
+
+    # Final safety net: drop any ghost rows that have no coordinates
+    roi_df = roi_df.dropna(subset=["start_pos"]).reset_index(drop=True)
+    
+    # Ensure missing columns exist for down-stream logging and processing
+    if "circular" not in roi_df.columns:
+        roi_df["circular"] = False
+    else:
+        roi_df["circular"] = roi_df["circular"].fillna(False)
+        
+    if "contig_split" not in roi_df.columns:
+        roi_df["contig_split"] = np.nan
+        
+    if "start_count" not in roi_df.columns:
+        roi_df["start_count"] = np.nan
+        
+    if "end_count" not in roi_df.columns:
+        roi_df["end_count"] = np.nan
+    # -----------------------------------------------------------------------
 
     # pick best rois if read checking has been done
     if no_extra is True:
@@ -592,7 +707,6 @@ def short(
     output_prophage_graphs(roi_df, depths, output, median, mad)
 
     # output hmm table
-
     logger.info("Writing PyHMMER Output to file.")
     output_all_phrogs(roi_orf_aa, best_phrog_results_dict, output, database, evalue)
 
